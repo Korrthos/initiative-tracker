@@ -100,10 +100,7 @@ export default class InitiativeTracker extends Plugin {
     }
 
     get canUseStatBlocks(): boolean {
-        if (this.app.plugins.enabledPlugins.has("obsidian-5e-statblocks")) {
-            return (window["FantasyStatblocks"]?.getVersion()?.major ?? 0) >= 4;
-        }
-        return false;
+        return true; // i know what i am doing. allegedly
     }
     get statblockVersion() {
         return window.FantasyStatblocks?.getVersion() ?? { major: 0 };
