@@ -1,8 +1,8 @@
 <script lang="ts">
     import { flip } from "svelte/animate";
     import { dndzone } from "svelte-dnd-action";
-    import { NAME_HEADER, TableHeader } from "./table";
-    import { ButtonComponent, Setting, setIcon } from "obsidian";
+    import { DEFAULT_HEADERS, NAME_HEADER, TableHeader } from "./table";
+    import { type App, Setting, setIcon } from "obsidian";
     import { createEventDispatcher } from "svelte";
     import { SORT_NUMBER, SORT_STRING } from "src/utils";
     import { EditModal } from "./edit-modal";
@@ -13,12 +13,12 @@
     } from "src/builder/builder.types";
 
     const dispatch = createEventDispatcher<{
-        update: TableHeaderState[];
+        save: TableHeaderState[];
         cancel: null;
-        reset: null;
     }>();
 
     export let headers: TableHeaderState[];
+    export let ownerApp: App;
     type DraggableHeader = { id: string; header: TableHeaderState };
     let items: DraggableHeader[] = [];
     for (const header of headers) {
@@ -32,17 +32,9 @@
         items = e.detail.items;
     }
 
-    $: dispatch(
-        "update",
-        items.reduce((a, b) => {
-            a.push(b.header);
-            return a;
-        }, [])
-    );
-
     const openModal = async (header?: TableHeaderState) => {
-        const modal = new EditModal(app);
-        modal.header = header ?? TableHeader.defaultState;
+        const modal = new EditModal(ownerApp);
+        modal.header = header ? { ...header } : TableHeader.defaultState;
         if (header) modal.editing = true;
         modal.open();
         return new Promise<TableHeaderState | void>((resolve) => {
@@ -56,16 +48,8 @@
         });
     };
 
-    const icon = (type: SortFunctions) => {
-        switch (type) {
-            case SortFunctions.LOCAL_COMPARE:
-                return SORT_STRING;
-            case SortFunctions.CONVERT_FRACTION:
-                return SORT_NUMBER;
-            case SortFunctions.CUSTOM:
-                return "function-square";
-        }
-    };
+    const icon = (type: SortFunctions) =>
+        type === SortFunctions.CONVERT_FRACTION ? SORT_NUMBER : SORT_STRING;
 
     const headerSettingName = (node: HTMLElement) => {
         new Setting(node)
@@ -98,15 +82,9 @@
                 })
             )
             .addExtraButton((b) => {
-                b.setIcon("edit").onClick(async () => {
+                b.setIcon("edit").setTooltip("Edit column").onClick(async () => {
                     const state = await openModal(header);
-                    if (
-                        state &&
-                        state.text?.length &&
-                        state.field?.length &&
-                        (state.type != SortFunctions.CUSTOM ||
-                            state?.func?.length)
-                    ) {
+                    if (state) {
                         items.splice(
                             items.findIndex((i) => i.id == id),
                             1,
@@ -117,7 +95,7 @@
                 });
             })
             .addExtraButton((b) =>
-                b.setIcon("trash").onClick(() => {
+                b.setIcon("trash").setTooltip("Remove column").onClick(() => {
                     items = items.filter((i) => i.id != id);
                 })
             );
@@ -126,12 +104,7 @@
         new Setting(node).setName("Add Header").addExtraButton((b) =>
             b.setIcon("plus-circle").onClick(async () => {
                 const state = await openModal();
-                if (
-                    state &&
-                    state.text?.length &&
-                    state.field?.length &&
-                    (state.type != SortFunctions.CUSTOM || state?.func?.length)
-                ) {
+                if (state) {
                     items.push({
                         id: getId(),
                         header: state
@@ -147,12 +120,9 @@
             .setDesc("Reset table headers to defaults.")
             .addExtraButton((b) =>
                 b.setIcon("reset").onClick(() => {
-                    dispatch("reset");
+                    items = DEFAULT_HEADERS.map(header => ({ id: getId(), header: { ...header } }));
                 })
             );
-    };
-    const cancel = (node: HTMLElement) => {
-        new ButtonComponent(node).setButtonText("Cancel").setCta();
     };
 </script>
 
@@ -181,7 +151,8 @@
 </div>
 
 <div class="cancel-button">
-    <div use:cancel on:click={() => dispatch("cancel")} />
+    <button type="button" on:click={() => dispatch("cancel")}>Cancel</button>
+    <button type="button" class="mod-cta" on:click={() => dispatch("save", items.map(item => item.header))}>Save headers</button>
 </div>
 
 <style scoped>
@@ -204,6 +175,7 @@
         align-items: center;
     }
     .cancel-button {
+        gap: 0.5rem;
         display: flex;
         justify-content: flex-end;
     }

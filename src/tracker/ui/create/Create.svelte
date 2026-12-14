@@ -11,11 +11,13 @@
 
     import { DICE } from "src/utils";
     import { SRDMonsterSuggestionModal } from "src/utils/suggester";
-    import { Creature } from "src/utils/creature";
+    import { Creature, parseInitiativeModifier } from "src/utils/creature";
     import type InitiativeTracker from "src/main";
     import type { Writable } from "svelte/store";
     import { equivalent } from "src/encounter";
     import { confirmWithModal } from "./modal";
+    import NumberEntry from "src/ui/NumberEntry.svelte";
+    import { prefersTouchInput } from "../viewport";
 
     let creature: Creature = new Creature({});
     export let amount = 1;
@@ -23,11 +25,11 @@
     export let adding: Writable<Array<[Creature, number]>>;
     export let editing: Writable<Creature>;
     export let isEditing: boolean;
+    export let displayName = "";
 
-    editing.subscribe((c) => {
-        if (!c) return;
-        creature = c;
-    });
+    export let modifier = "0";
+
+    $: if ($editing) creature = $editing;
 
     $: {
         if (Platform.isMobile) {
@@ -35,7 +37,6 @@
         }
     }
 
-    let modifier = JSON.stringify(creature.modifier ?? 0);
     const prior = modifier;
     const saveButton = (node: HTMLElement) => {
         new ExtraButtonComponent(node)
@@ -142,10 +143,13 @@
         new ExtraButtonComponent(node)
             .setIcon(DICE)
             .setTooltip("Roll Initiative")
-            .onClick(async () => {
-                creature.initiative = await plugin.getInitiativeValue(
-                    creature.modifier
-                );
+            .onClick(() => {
+                const parsedModifier = parseInitiativeModifier(modifier);
+                if (parsedModifier === undefined) {
+                    new Notice("Enter a numeric initiative modifier or an array of numbers.");
+                    return;
+                }
+                creature.initiative = plugin.getInitiativeValue(parsedModifier);
             });
     };
     let nameInput: TextComponent, displayNameInput: HTMLInputElement;
@@ -156,19 +160,26 @@
     };
     let modal: SRDMonsterSuggestionModal;
     const createModal = () => {
+        if (isEditing && creature.player) return;
         modal = new SRDMonsterSuggestionModal(
             plugin.app,
             nameInput,
             plugin.bestiary
         );
-        modal.onSelect(async (selected) => {
+        modal.onSelect((selected) => {
             if (selected.item) {
-                creature = Creature.from(selected.item);
-
-                creature.initiative = await plugin.getInitiativeValue(
-                    creature.modifier
-                );
-                nameInput.setValue(creature.name);
+                const entry = Creature.from(selected.item);
+                if (isEditing) {
+                    entry.id = creature.id;
+                    entry.static = creature.static;
+                    entry.hidden = creature.hidden;
+                    entry.friendly = creature.friendly;
+                    $editing = entry;
+                }
+                entry.initiative = plugin.getInitiativeValue(entry.modifier);
+                creature = entry;
+                modifier = JSON.stringify(entry.modifier);
+                nameInput.setValue(entry.name);
             }
             modal.close();
         });
@@ -177,7 +188,7 @@
     onMount(() => {
         if (isEditing) {
             setImmediate(() => {
-                displayNameInput.focus();
+                if (displayNameInput?.isConnected && !prefersTouchInput(displayNameInput.ownerDocument.defaultView)) displayNameInput.focus();
                 createModal();
             });
         } else {
@@ -210,7 +221,11 @@
         <div>
             <label for="add-display">Display Name</label>
             <input
-                bind:value={creature.display}
+                value={isEditing ? displayName : creature.display ?? ""}
+                on:input={(event) => {
+                    if (isEditing) displayName = event.currentTarget.value;
+                    else creature.display = event.currentTarget.value;
+                }}
                 bind:this={displayNameInput}
                 id="add-display"
                 type="text"
@@ -219,14 +234,15 @@
             />
         </div>
         <div>
-            <label for="add-hp">HP</label>
+            <label for="add-hp">HP</label><NumberEntry label="HP" value={creature.hp} showLabel={false} decimal min={0}
+                on:set={(event) => creature.hp = Number(event.detail)}>
             <input
                 bind:value={creature.hp}
                 id="add-hp"
                 type="number"
                 name="hp"
                 tabindex="0"
-            />
+            /></NumberEntry>
         </div>
         <div>
             <label for="hit-dice">Hit Dice</label>
@@ -239,7 +255,8 @@
             />
         </div>
         <div>
-            <label for="add-ac">AC</label>
+            <label for="add-ac">AC</label><NumberEntry label="AC" value={creature.ac} showLabel={false} decimal sign="minus" allowText
+                on:set={(event) => { creature.ac = event.detail; creature.dirty_ac = true; }}>
             <input
                 bind:value={creature.ac}
                 on:change={() => (creature.dirty_ac = true)}
@@ -247,28 +264,30 @@
                 name="ac"
                 type="text"
                 tabindex="0"
-            />
+            /></NumberEntry>
         </div>
         <div>
-            <label for="add-mod">Modifier</label>
+            <label for="add-mod">Modifier</label><NumberEntry label="Modifier" value={modifier} showLabel={false} decimal sign="minus" allowText
+                on:set={(event) => modifier = event.detail}>
             <input
                 bind:value={modifier}
                 id="add-mod"
                 type="text"
                 name="add-mod"
                 tabindex="0"
-            />
+            /></NumberEntry>
         </div>
 
         <div class="initiative">
-            <label for="add-init">Initiative</label>
+            <label for="add-init">Initiative</label><NumberEntry label="Initiative" value={creature.initiative} showLabel={false} decimal sign="minus"
+                on:set={(event) => creature.initiative = Number(event.detail)}>
             <input
                 bind:value={creature.initiative}
                 id="add-init"
                 type="number"
                 name="initiative"
                 tabindex="0"
-            />
+            /></NumberEntry>
             <div class="dice" use:diceButton />
         </div>
 
@@ -288,14 +307,15 @@
         {/key}
 
         <div class="amount">
-            <label for="add-init">Amount</label>
+            <label for="add-amount">Amount</label><NumberEntry label="Amount" value={amount} showLabel={false} min={1}
+                on:set={(event) => amount = Number(event.detail)}>
             <input
                 bind:value={amount}
-                id="add-init"
+                id="add-amount"
                 type="number"
                 name="initiative"
                 tabindex="0"
-            />
+            /></NumberEntry>
         </div>
     </div>
     {#if !isEditing && !Platform.isMobile}

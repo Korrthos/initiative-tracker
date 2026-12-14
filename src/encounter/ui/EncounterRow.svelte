@@ -9,14 +9,18 @@
         RANDOM_HP,
         START_ENCOUNTER
     } from "src/utils";
-    import { Creature } from "src/utils/creature";
+    import type { Creature } from "src/utils/creature";
+    import { expandEncounterCreatures, getEncounterEnemies } from "../encounter-creatures";
+    import { ADD_PARTY_LEVELS, ADD_PARTY_LEVELS_HELP, needsPartyLevels } from "src/utils/difficulty-scale";
     import CreatureComponent from "./Creature.svelte";
-    import type { StackRoller } from "@javalent/dice-roller";
+    import type { DiceRollerStack } from "src/types/dice-roller";
     import { setContext } from "svelte";
 
     export let name: string = "Encounter";
     export let creatures: Map<Creature, number | string>;
     export let players: string[];
+    export let resolvePlayers: () => string[] = () => players;
+    export let useSavedRoster = false;
 
     export let hide: string[] = [];
     export let playerLevels: number[];
@@ -27,7 +31,7 @@
     export let rollHP: boolean = plugin.data.rollHP;
 
     let creatureMap: Map<Creature, number> = new Map();
-    const rollerMap: Map<Creature, StackRoller> = new Map();
+    const rollerMap: Map<Creature, DiceRollerStack> = new Map();
     const rpgSystem = getRpgSystem(plugin);
 
     for (let [creature, count] of creatures) {
@@ -49,32 +53,21 @@
         }
     }
 
-    $: difficulty = rpgSystem.getEncounterDifficulty(creatureMap, playerLevels);
+    $: missingPartyLevels = needsPartyLevels(rpgSystem.getDifficultyThresholds(playerLevels));
+    $: difficulty = missingPartyLevels ? null
+        : rpgSystem.getEncounterDifficulty(getEncounterEnemies(creatureMap), playerLevels);
 
     const open = (node: HTMLElement) => {
         new ExtraButtonComponent(node)
             .setIcon(START_ENCOUNTER)
             .setTooltip("Begin Encounter")
-            .onClick(async () => {
-                if (!plugin.view) {
-                    await plugin.addTrackerView();
-                }
-
-                const view = plugin.view;
-                const creatures = [...creatureMap]
-                    .map(([creature, number]) => {
-                        if (isNaN(Number(number)) || number < 1)
-                            return [creature.toJSON()];
-                        return [...Array(number).keys()].map((v) =>
-                            Creature.new(creature).toJSON()
-                        );
-                    })
-                    .flat();
-                const playerList = players.map((p) =>
+            .onClick(() => {
+                const creatures = expandEncounterCreatures(creatureMap).map(creature => creature.toJSON());
+                const playerList = resolvePlayers().map((p) =>
                     plugin.getPlayerByName(p).toJSON()
                 );
 
-                tracker.new(plugin, {
+                return plugin.startEncounter({
                     creatures: [...playerList, ...creatures],
                     name,
                     round: 1,
@@ -83,8 +76,7 @@
                     newLog: true,
                     roll: true,
                     rollHP
-                });
-                plugin.app.workspace.revealLeaf(view.leaf);
+                }, useSavedRoster);
             });
     };
 
@@ -97,14 +89,7 @@
             await plugin.addTrackerView();
         }
         const view = plugin.view;
-        const creatures: Creature[] = [...creatureMap]
-            .map(([creature, number]) => {
-                if (isNaN(Number(number)) || number < 1) return [creature];
-                return [...Array(number).keys()].map((v) =>
-                    Creature.new(creature)
-                );
-            })
-            .flat();
+        const creatures = expandEncounterCreatures(creatureMap);
         tracker.add(plugin, rollHP, ...creatures);
     };
 
@@ -197,7 +182,9 @@
     {#if plugin.data.displayDifficulty}
         <td>
             <div class="encounter-xp difficulty">
-                {#if difficulty.value}
+                {#if missingPartyLevels}
+                    <span class="difficulty-label" aria-label={ADD_PARTY_LEVELS_HELP}>{ADD_PARTY_LEVELS}</span>
+                {:else if Number.isFinite(difficulty.value) && difficulty.displayName !== DEFAULT_UNDEFINED}
                     <span
                         aria-label={difficulty.summary}
                         class={difficulty.cssClass}
@@ -222,19 +209,19 @@
 
 <style>
     .deadly .difficulty-label {
-        color: red;
+        color: var(--color-red, red);
     }
     .hard .difficulty-label {
-        color: orange;
+        color: var(--color-orange, orange);
     }
     .medium .difficulty-label {
-        color: yellow;
+        color: var(--color-yellow, yellow);
     }
     .easy .difficulty-label {
-        color: green;
+        color: var(--color-green, green);
     }
     .trivial .difficulty-label {
-        color: #aaaaaa;
+        color: var(--text-muted, #aaaaaa);
     }
     .icons {
         display: flex;

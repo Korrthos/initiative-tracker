@@ -2,16 +2,62 @@ import type { Condition } from "src/types/creatures";
 import type { HomebrewCreature } from "src/types/creatures";
 import type { SRDMonster } from "src/types/creatures";
 import type { CreatureState } from "src/types/creatures";
-import { Conditions } from ".";
+import { Conditions, conditionAmount } from "./conditions";
 import { DEFAULT_UNDEFINED } from "./constants";
 import type InitiativeTracker from "src/main";
 
 export function getId() {
     return "ID_xyxyxyxyxyxy".replace(/[xy]/g, function (c) {
-        var r = (Math.random() * 16) | 0,
+        const r = (Math.random() * 16) | 0,
             v = c == "x" ? r : (r & 0x3) | 0x8;
         return v.toString(16);
     });
+}
+
+export function playerIdentity(player: HomebrewCreature): string {
+    return player.builderPlaceholder || !player.name?.trim()
+        ? `id:${player.id}`
+        : `name:${player.name.trim().toLowerCase()}`;
+}
+
+export function parsePlayerLevel(level: unknown): number | undefined {
+    if (typeof level === "string" && /^\d+$/.test(level.trim())) {
+        level = Number(level);
+    }
+    return typeof level === "number" && Number.isSafeInteger(level) && level > 0
+        ? level
+        : undefined;
+}
+
+export function isInitiativeModifier(value: unknown): value is number | number[] {
+    return Number.isFinite(value) ||
+        (Array.isArray(value) && value.length > 0 && value.every(Number.isFinite));
+}
+
+export function parseInitiativeModifier(text: string): number | number[] | undefined {
+    try {
+        const value: unknown = JSON.parse(text);
+        if (isInitiativeModifier(value)) return value;
+    } catch { /* The field can contain incomplete input. */ }
+}
+
+function readCreatureModifier(value: unknown): number | number[] | undefined {
+    if (Array.isArray(value) &&
+        value.every((part: unknown): part is number => typeof part === "number")) {
+        return value;
+    }
+    if (typeof value === "number") return value;
+    if (typeof value === "string" && !isNaN(Number(value))) return Number(value);
+}
+
+function readCreatureHP(value: unknown): number {
+    if (typeof value === "string") {
+        const text = value.trim();
+        // Fantasy Statblocks also accepts an average followed by its hit dice in parentheses.
+        const average = /^(\d+(?:\.\d+)?)\s*\(\s*\d*d\d+(?:\s*[+-]\s*(?:\d*d\d+|\d+))*\s*\)$/i.exec(text)?.[1];
+        value = Number(average ?? text);
+    }
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 export class Creature {
@@ -28,12 +74,16 @@ export class Creature {
     note: string;
     enabled: boolean = true;
     hidden: boolean = false;
+    revealedAC = false;
     max: number;
     current_max: number;
-    level: number;
+    level: number | string;
     player: boolean;
+    builderPlaceholder?: boolean;
     status: Set<Condition> = new Set();
+    autoUnconsciousName?: string;
     marker: string;
+    baseColor?: string;
     initiative: number;
     manualOrder: number;
     static: boolean = false;
@@ -41,32 +91,43 @@ export class Creature {
     id: string;
     xp: number;
     viewing: boolean = false;
-    number = 0;
+    number?: number;
     display: string;
     friendly: boolean = false;
     "statblock-link": string;
     cr: string | number;
     path: string;
     setModifier(modifier: number[] | number) {
-        if (modifier) {
-            if (Array.isArray(modifier)) {
-                this.modifier = [...modifier];
-            }
-            if (!isNaN(Number(modifier))) {
-                this.modifier = Number(modifier);
-            }
+        if (Array.isArray(modifier)) {
+            this.modifier = [...modifier];
+        } else if ((modifier || modifier === 0) && !isNaN(Number(modifier))) {
+            this.modifier = Number(modifier);
         }
         this.modifier = this.modifier ?? 0;
     }
-    addCondition(condition: Condition) {
-        if (![...this.status].find(cond => cond.name === condition.name && cond.amount === condition.amount)) {
-            this.status.add(condition);
+    syncUnconscious(previousHP: number, apply: boolean, remove: boolean, condition?: Condition) {
+        if (remove && previousHP <= 0 && this.hp > 0 && this.autoUnconsciousName) {
+            this.status = new Set([...this.status].filter(s => s.name !== this.autoUnconsciousName));
+            this.autoUnconsciousName = undefined;
+        }
+        if (apply && this.hp <= 0 && condition && ![...this.status].some(s => s.name === condition.name)) {
+            this.addCondition(condition);
+            this.autoUnconsciousName = condition.name;
         }
     }
+    addCondition(condition: Condition) {
+        if (this.autoUnconsciousName === condition.name) this.autoUnconsciousName = undefined;
+        const applied = { ...condition, amount: conditionAmount(condition) };
+        const existing = [...this.status].find(status => status.name === applied.name);
+        if (existing) Object.assign(existing, applied);
+        else this.status.add(applied);
+    }
     removeCondition(condition: Condition) {
+        if (this.autoUnconsciousName === condition.name) this.autoUnconsciousName = undefined;
         this.status = new Set(
             [...this.status].filter((s) => s.id != condition.id)
-        );    }
+        );
+    }
     constructor(public creature: HomebrewCreature, initiative: number = 0) {
         this.name = creature.name;
         this.display = creature.display;
@@ -78,14 +139,16 @@ export class Creature {
         this.setModifier(creature.modifier);
         this.current_ac = this.ac = creature.ac ?? undefined;
         this.dirty_ac = false;
-        this.max = this.current_max = creature.hp ? Number(creature.hp) : 0;
+        this.max = this.current_max = readCreatureHP(creature.hp);
         this.note = creature.note;
         this.level = creature.level;
         this.player = creature.player;
+        this.builderPlaceholder = creature.builderPlaceholder;
 
         this.rollHP = creature.rollHP;
 
         this.marker = creature.marker;
+        this.baseColor = creature.baseColor;
 
         this.hp = this.max;
         this.temp = 0;
@@ -104,10 +167,8 @@ export class Creature {
 
         this.cr = creature.cr;
         this.id = creature.id ?? getId();
-        if ("statblock-link" in creature) {
-            this["statblock-link"] = (creature as any)[
-                "statblock-link"
-            ] as string;
+        if (typeof creature["statblock-link"] === "string") {
+            this["statblock-link"] = creature["statblock-link"];
         }
         if ("hit_dice" in creature && typeof creature.hit_dice == "string") {
             this.hit_dice = creature.hit_dice;
@@ -128,19 +189,17 @@ export class Creature {
         return DEFAULT_UNDEFINED;
     }
 
+    getBaseName() {
+        return typeof this.display === "string" && this.display.trim() ? this.display : this.name ?? "";
+    }
+
     getName() {
-        let name = [this.display ?? this.name];
-        /* if (this.display) {
-            return this.display;
-        } */
-        if (this.number > 0) {
-            name.push(`${this.number}`);
-        }
-        return name.join(" ");
+        const name = this.getBaseName();
+        return this.number > 0 ? `${name} ${this.number}` : name;
     }
     getStatblockLink(): string {
-        if ("statblock-link" in this) {
-            const value = this["statblock-link"];
+        const value = this["statblock-link"];
+        if (typeof value === "string") {
             return value.startsWith("#")
                 ? `[${this.name}](${this.note}${value})`
                 : value;
@@ -176,19 +235,13 @@ export class Creature {
     }
 
     static from(creature: HomebrewCreature | SRDMonster) {
-        const modifier =
-            "modifier" in creature
-                ? creature.modifier
-                : Math.floor(
-                      (("stats" in creature && creature.stats.length > 1
-                          ? creature.stats[1]
-                          : 10) -
-                          10) /
-                          2
-                  );
+        const dexterity = creature.stats?.[1];
+        const modifier = "modifier" in creature
+            ? readCreatureModifier(creature.modifier)
+            : Math.floor(((dexterity ?? 10) - 10) / 2);
         return new Creature({
             ...creature,
-            modifier: modifier
+            modifier
         });
     }
 
@@ -197,7 +250,7 @@ export class Creature {
 
         this.setModifier(creature.modifier);
 
-        this.current_max = this.max = creature.hp ? Number(creature.hp) : 0;
+        this.current_max = this.max = readCreatureHP(creature.hp);
 
         if (this.hp > this.max) this.hp = this.max;
 
@@ -205,6 +258,7 @@ export class Creature {
         this.note = creature.note;
         this.level = creature.level;
         this.player = creature.player;
+        this.path = creature.path;
         this["statblock-link"] = creature["statblock-link"];
 
         this.marker = creature.marker;
@@ -216,10 +270,15 @@ export class Creature {
     }
 
     toJSON(): CreatureState {
+        const statusAmounts = Object.fromEntries([...this.status].flatMap(condition => {
+            const amount = conditionAmount(condition);
+            return amount === undefined ? [] : [[condition.name, amount]];
+        }));
         return {
             name: this.name,
             display: this.display,
             initiative: this.initiative,
+            manualOrder: this.manualOrder,
             static: this.static,
             modifier: this.modifier,
             hp: this.max,
@@ -227,16 +286,21 @@ export class Creature {
             cr: this.cr,
             ac: this.ac,
             currentAC: this.current_ac,
+            revealedAC: this.revealedAC || undefined,
             note: this.note,
             path: this.path,
             id: this.id,
             marker: this.marker,
+            baseColor: this.baseColor,
             currentHP: this.hp,
             tempHP: this.temp,
             status: Array.from(this.status).map((c) => c.name),
+            ...(Object.keys(statusAmounts).length ? { statusAmounts } : {}),
+            autoUnconsciousName: this.autoUnconsciousName,
             enabled: this.enabled,
             level: this.level,
             player: this.player,
+            builderPlaceholder: this.builderPlaceholder,
             xp: this.xp,
             active: this.active,
             hidden: this.hidden,
@@ -248,36 +312,35 @@ export class Creature {
     }
 
     static fromJSON(state: CreatureState, plugin: InitiativeTracker) {
-        let creature: Creature;
-        if (state.player) {
-            creature =
-                plugin.getPlayerByName(state.name) ??
-                new Creature(state, state.initiative);
-            creature.initiative = state.initiative;
-        } else {
-            creature = new Creature(state, state.initiative);
+        const source = state.player && !state.builderPlaceholder
+            ? plugin.getPlayerByName(state.name)
+            : undefined;
+        const { number, ...properties } = state;
+        const creature = new Creature({ ...source?.creature, ...properties }, state.initiative);
+        if (!creature.player && Number.isSafeInteger(number) && number >= 0) {
+            creature.number = number;
         }
-        creature.enabled = state.enabled;
+        creature.enabled = state.enabled ?? true;
 
         creature.temp = state.tempHP ? state.tempHP : 0;
-        creature.current_max = state.currentMaxHP;
-        creature.hp = state.currentHP;
-        creature.current_ac = state.currentAC;
-        let statuses: Condition[] = [];
-        for (const status of state.status) {
-            const existing = Conditions.find(({ name }) => status == name);
-            if (existing) {
-                statuses.push(existing);
-            } else {
-                statuses.push({
-                    name: status,
-                    description: null,
-                    id: getId()
-                });
-            }
+        creature.current_max = state.currentMaxHP ?? creature.max;
+        creature.hp = state.currentHP ?? creature.current_max;
+        creature.current_ac = state.currentAC ?? creature.ac;
+        creature.revealedAC = state.revealedAC === true;
+        creature.manualOrder = state.manualOrder;
+        for (const name of state.status ?? []) {
+            const existing: Condition = plugin.data?.statuses?.find(condition => condition.name === name) ??
+                Conditions.find(condition => condition.name === name) ??
+                { name, description: null, id: getId() };
+            const amount = state.statusAmounts?.[name];
+            creature.addCondition(typeof amount === "number"
+                ? { ...existing, hasAmount: true, amount }
+                : { ...existing, amount: existing.startingAmount ?? existing.amount });
         }
-        creature.status = new Set(statuses);
+        creature.autoUnconsciousName = [...creature.status].some(s => s.name === state.autoUnconsciousName)
+            ? state.autoUnconsciousName : undefined;
         creature.active = state.active;
+        creature.baseColor = state.baseColor;
         return creature;
     }
 }

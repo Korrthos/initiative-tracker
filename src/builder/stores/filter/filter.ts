@@ -1,6 +1,7 @@
 import copy from "fast-copy";
+import { bestiaryValue } from "../bestiary-value";
 import type { SRDMonster } from "src/types/creatures";
-import { prepareSimpleSearch, type SearchResult } from "obsidian";
+import { prepareSimpleSearch } from "obsidian";
 import type InitiativeTracker from "src/main";
 import { convertFraction } from "src/utils";
 import { getId } from "src/utils/creature";
@@ -25,6 +26,7 @@ interface BaseFilter {
     text: string;
     id: string;
     derive: boolean;
+    contextual?: boolean;
 }
 interface RangeFilter extends BaseFilter {
     type: FilterType.Range;
@@ -32,7 +34,7 @@ interface RangeFilter extends BaseFilter {
 }
 interface OptionsFilter extends BaseFilter {
     type: FilterType.Options;
-    options: string[];
+    options: (string | number)[];
 }
 interface StringFilter extends BaseFilter {
     type: FilterType.Search;
@@ -63,7 +65,7 @@ export interface RangeFilterStore
     type: FilterType.Range;
 }
 export interface OptionsFilterStore
-    extends BaseFilterStore<OptionsFilter, number | string> {
+    extends BaseFilterStore<OptionsFilter, unknown> {
     type: FilterType.Options;
 }
 export interface StringFilterStore
@@ -109,12 +111,11 @@ const createRangeFilter: FilterFactory<RangeFilter> = (filter) => {
     };
 };
 
-function normalize(str: string): string {
-    if (typeof str !== "string") return str;
-    return str.toLowerCase();
+function normalize(value: string | number) {
+    return typeof value === "string" ? value.toLowerCase() : value;
 }
 const createOptionsFilter: FilterFactory<OptionsFilter> = (filter) => {
-    const store = writable<string[]>([]);
+    const store = writable<OptionsFilter["options"]>([]);
     const { subscribe, set, update } = store;
 
     const isDefault = derived(store, (existing) => {
@@ -126,14 +127,13 @@ const createOptionsFilter: FilterFactory<OptionsFilter> = (filter) => {
         subscribe,
         set,
         reset: () => set([]),
-        compare: (value: number | string | Array<string>) => {
+        compare: (value: unknown) => {
             if (get(isDefault)) return true;
-            if (typeof value === "number") return false;
             const values = get(store);
             if (Array.isArray(value)) {
-                return value.some((v) => values.includes(normalize(v)));
+                return value.some((item: unknown) => (typeof item === "string" || typeof item === "number") && values.includes(normalize(item)));
             }
-            return values.includes(normalize(value));
+            return (typeof value === "string" || typeof value === "number") && values.includes(normalize(value));
         },
         update,
         filter,
@@ -142,8 +142,7 @@ const createOptionsFilter: FilterFactory<OptionsFilter> = (filter) => {
 };
 
 const createStringFilter: FilterFactory<StringFilter> = (filter) => {
-    let DEFAULT_STRING: string = "";
-    const store = writable<string>(DEFAULT_STRING);
+    const store = writable("");
     const { subscribe, set, update } = store;
 
     const isDefault = derived(store, (existing) => {
@@ -156,11 +155,10 @@ const createStringFilter: FilterFactory<StringFilter> = (filter) => {
         getIsDefault: () => get(isDefault),
         subscribe,
         set,
-        reset: () => set(DEFAULT_STRING),
+        reset: () => set(""),
         compare: (value: number | string) => {
             if (get(isDefault)) return true;
-            if (typeof value === "number") return false;
-            return get(isDefault) || search(value) != null;
+            return typeof value === "string" && search(value) != null;
         },
         update,
         filter,
@@ -180,77 +178,60 @@ function getFilterStore(filter: Filter) {
 }
 export type BuiltFilterStore = ReturnType<typeof createFilterStore>;
 
-function getDerivedFilterOptions(
-    creatures: SRDMonster[],
-    filters: Filter[]
-): Map<Filter, Set<any>> {
-    const options = new Map(filters.map((f) => [f, new Set()]));
-    for (const creature of creatures) {
-        for (const filter of filters) {
-            for (const field of filter.fields) {
-                if (field in creature) {
-                    switch (filter.type) {
-                        case FilterType.Range: {
-                            let fieldAsNumber = convertFraction(
-                                creature[field]
-                            );
-                            if (fieldAsNumber == null || isNaN(fieldAsNumber))
-                                continue;
-                            const current = [
-                                ...options.get(filter)
-                            ] as number[];
-                            if (!current.length) {
-                                current[0] = Infinity;
-                                current[1] = -Infinity;
-                            }
-                            current[0] = Math.min(current[0], fieldAsNumber);
-                            if (
-                                Math.max(current[1], fieldAsNumber) !=
-                                current[0]
-                            ) {
-                                current[1] = Math.max(
-                                    current[1],
-                                    fieldAsNumber
-                                );
-                            }
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const sortOptions = (values: (string | number)[]) =>
+    values.sort((a, b) => collator.compare(String(a), String(b)));
 
-                            options.set(filter, new Set(current));
-                            break;
-                        }
-                        case FilterType.Options: {
-                            if (Array.isArray(creature[field])) {
-                                for (const value of creature[field]) {
-                                    options.get(filter).add(normalize(value));
-                                }
-                            } else if (typeof creature[field] === "string") {
-                                options
-                                    .get(filter)
-                                    .add(normalize(creature[field]));
-                            }
-                            break;
-                        }
-                        case FilterType.Search: {
-                            continue;
-                        }
-                    }
-                    continue;
+function deriveOptions(filter: Filter, creatures: SRDMonster[]) {
+    if (!filter.derive || filter.type === FilterType.Search) return;
+    const values = creatures.flatMap(creature => filter.fields.map(field => bestiaryValue(creature, field)));
+    if (filter.type === FilterType.Range) {
+        const range = values.reduce<[number, number] | undefined>((range, value) => {
+            if (typeof value !== "string" && typeof value !== "number") return range;
+            const number = convertFraction(value);
+            if (!Number.isFinite(number)) return range;
+            return range ? [Math.min(range[0], number), Math.max(range[1], number)] : [number, number];
+        }, undefined);
+        if (range) filter.options = range;
+        return;
+    }
+    const options = new Set<string | number>();
+    for (const value of values) {
+        if (typeof value === "string") options.add(normalize(value));
+        else if (typeof value === "number" && Number.isFinite(value)) options.add(value);
+        else if (Array.isArray(value)) {
+            for (const item of value as unknown[]) {
+                if (typeof item === "string" || (typeof item === "number" && Number.isFinite(item))) {
+                    options.add(normalize(item));
                 }
             }
         }
     }
-    return options;
+    filter.options = sortOptions([...options]);
+}
+
+function matches(creature: SRDMonster, filter: FilterStore) {
+    // Existing multi-field filters use the first available field, skipping
+    // unrelated layouts. A virtual PF2e column applies to every row.
+    const field = filter.filter.fields.find(key =>
+        key in creature || key === "pf2.type" || key === "pf2.level" || key === "pf2.traits"
+    );
+    if (field === undefined) return true;
+    const value = bestiaryValue(creature, field);
+    if (filter.type === FilterType.Options && Array.isArray(value)) return filter.compare(value);
+    return (typeof value === "string" || typeof value === "number") && filter.compare(value);
 }
 
 export function createFilterStore(
     creatures: Writable<SRDMonster[]>,
-    plugin: InitiativeTracker
+    plugin: { data: Pick<InitiativeTracker["data"], "builder">; saveSettingsWithNotice: () => void }
 ) {
     const buildAndSubscribe = (filter: Filter) => {
         const store = getFilterStore(filter);
         map.set(filter.id, store);
         subscriptions.set(
             filter.id,
-            store.subscribe((_) => {
+            store.subscribe(() => {
                 filters$.update((f) => f);
             })
         );
@@ -261,12 +242,13 @@ export function createFilterStore(
     const filters$ = writable(map);
     const filterMap: Map<string, Filter> = new Map();
     filters$.subscribe((f) => {
+        filterMap.clear();
         for (const [id, filter] of f) {
             filterMap.set(id, filter.filter);
         }
     });
 
-    const subscriptions = new Map();
+    const subscriptions = new Map<string, () => void>();
     if (!plugin.data.builder) {
         plugin.data.builder = {
             sidebarIcon: true,
@@ -290,62 +272,46 @@ export function createFilterStore(
     }
     const filters = plugin.data.builder?.filters?.filters ?? DEFAULT_FILTERS;
     const layouts = plugin.data.builder?.filters?.layout ?? getDefaultLayout();
-    const needToDerive = filters.filter((f) => f.derive);
-    if (needToDerive.length) {
-        const options = getDerivedFilterOptions(get(creatures), filters);
-        for (const [filter, set] of options) {
-            filter.options = Array.from(set) as any[];
-        }
-    }
     for (const filter of filters) {
-        buildAndSubscribe(filter);
+        deriveOptions(filter, get(creatures));
+        if (filter.id !== NAME_FILTER_ID) buildAndSubscribe(filter);
     }
     const filtered = derived([creatures, filters$], ([creatures, filters$]) => {
-        const filtered: SRDMonster[] = [];
         const filters = Array.from(filters$.values());
-        for (const creature of creatures) {
-            if (
-                filters.every((filter) => {
-                    if (!filter.filter.fields.length) return true;
-                    for (const field of filter.filter.fields) {
-                        if (!(field in creature)) continue;
-                        return filter.compare(creature[field]);
-                    }
-                    return true;
-                })
-            ) {
-                filtered.push(creature);
-            }
+        const active = filters.filter(filter => !filter.getIsDefault());
+        for (const store of filters) {
+            if (store.type !== FilterType.Options || !store.filter.derive || !store.filter.contextual) continue;
+            const options = { ...store.filter };
+            deriveOptions(options, creatures.filter(c => active.every(f => f === store || matches(c, f))));
+            store.options = sortOptions([...new Set([...options.options, ...get(store)])]);
         }
-        return filtered;
+        return creatures.filter(c => active.every(f => matches(c, f)));
     });
 
     const layout = writable(layouts ?? getDefaultLayout());
     const setLayout = (newLayout: FilterLayout) => {
         layout.set(newLayout);
-        plugin.data.builder.filters.layout = newLayout;
-        plugin.saveSettings();
+        saveFilters();
     };
-    const resetLayout = (def?: boolean) => {
-        setLayout(def ? ORIGINAL_DEFAULT_LAYOUT : getDefaultLayout());
-        updateAndSave((f) => {
-            f.clear();
-            const filters = def ? DEFAULT_FILTERS : getDefaultFilters();
-            for (const filter of filters) {
-                buildAndSubscribe(filter);
-            }
-            return f;
-        });
+    const resetLayout = (useDefaults = false, persist = true) => {
+        const next = useDefaults ? copy(DEFAULT_FILTERS) : getDefaultFilters();
+        for (const id of map.keys()) if (id !== NAME_FILTER_ID) remove(id, map);
+        for (const filter of next) if (filter.id !== NAME_FILTER_ID) add(filter, map);
+        filters$.set(map);
+        layout.set(useDefaults ? copy(ORIGINAL_DEFAULT_LAYOUT) : getDefaultLayout());
+        if (persist) saveFilters();
     };
+    function saveFilters() {
+        plugin.data.builder.filters = {
+            layout: get(layout),
+            filters: [...map.values()].map((store) => store.filter)
+                .filter((filter) => filter.id !== NAME_FILTER_ID)
+        };
+        plugin.saveSettingsWithNotice();
+    }
     function updateAndSave(updater: Updater<Map<string, FilterStore>>) {
-        filters$.update((filters) => {
-            const updated = updater(filters);
-            plugin.data.builder.filters.filters = [...updated.values()].map(
-                (f) => f.filter
-            );
-            plugin.saveSettings();
-            return updated;
-        });
+        filters$.update(updater);
+        saveFilters();
     }
     const active = derived(filters$, (filters$) => {
         let active = 0;
@@ -362,17 +328,12 @@ export function createFilterStore(
     ) as StringFilterStore;
 
     const add = (filter: Filter, filters: Map<string, FilterStore>) => {
-        if (filter.derive) {
-            const options = getDerivedFilterOptions(get(creatures), [filter]);
-            for (const [filter, set] of options) {
-                filter.options = Array.from(set) as any[];
-            }
-        }
+        deriveOptions(filter, get(creatures));
         const store = getFilterStore(filter);
         filters.set(filter.id, store);
         subscriptions.set(
             filter.id,
-            store.subscribe((_) => filters$.update((f) => f))
+            store.subscribe(() => filters$.update((f) => f))
         );
         return filters;
     };
@@ -384,7 +345,54 @@ export function createFilterStore(
         }
         return filters;
     };
+    function refreshOptions(entries: SRDMonster[]) {
+        for (const store of map.values()) {
+            const { filter } = store;
+            if (!filter.derive) continue;
+            if (store.type === FilterType.Range && filter.type === FilterType.Range) {
+                const wasDefault = store.getIsDefault();
+                const selected = get(store);
+                deriveOptions(filter, entries);
+                store.options = wasDefault ? filter.options : [
+                    Math.min(filter.options[0], selected[0]),
+                    Math.max(filter.options[1], selected[1])
+                ];
+                if (wasDefault) store.reset();
+                else store.set(selected);
+            } else if (store.type === FilterType.Options && filter.type === FilterType.Options) {
+                deriveOptions(filter, entries);
+                store.options = sortOptions([...new Set([...filter.options, ...get(store)])]);
+            }
+        }
+        filters$.set(map);
+    }
+
     return {
+        applyDraft: (nextLayout: FilterLayout, definitions: Map<string, Filter>) => {
+            const ids = new Set(nextLayout.flatMap(group => group.nested.map(item => item.id)));
+            for (const group of get(layout)) {
+                for (const {id} of group.nested) {
+                    if (id !== NAME_FILTER_ID && !ids.has(id)) remove(id, map);
+                }
+            }
+            for (const id of ids) {
+                const definition = definitions.get(id);
+                if (id === NAME_FILTER_ID || !definition ||
+                    JSON.stringify(map.get(id)?.filter) === JSON.stringify(definition)) continue;
+                remove(id, map);
+                add(copy(definition), map);
+            }
+            filters$.set(map);
+            setLayout(copy(nextLayout));
+        },
+        appendGroup: (filters: Filter[]) => {
+            for (const filter of filters) add(filter, map);
+            filters$.set(map);
+            setLayout([...get(layout), {
+                id: getId(), type: "nested",
+                nested: filters.map(({id}) => ({id, type: "filter"}))
+            }]);
+        },
         add: (filter: Filter) =>
             updateAndSave((filters) => add(filter, filters)),
         update: (id: string, newFilter: Filter) =>
@@ -411,6 +419,7 @@ export function createFilterStore(
             set: setLayout
         },
         resetLayout,
+        refreshOptions,
         getOrDefault(id: string): Filter {
             return filterMap?.get(id) ?? copy(DEFAULT_NEW_FILTER);
         },
@@ -421,12 +430,14 @@ export function createFilterStore(
 
 export const name = writable<string>();
 
+export const NAME_FILTER_ID = "ID_DEFAULT_NAME_FILTER";
+
 const NAME_FILTER: StringFilter = {
     type: FilterType.Search,
     text: "Name",
     fields: ["name"],
     options: "",
-    id: "ID_DEFAULT_NAME_FILTER",
+    id: NAME_FILTER_ID,
     derive: false
 };
 

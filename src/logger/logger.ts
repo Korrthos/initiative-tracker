@@ -1,6 +1,7 @@
-import { normalizePath, TFile } from "obsidian";
+import { Notice, normalizePath, TFile } from "obsidian";
 import type InitiativeTracker from "../main";
 import type { Creature } from "../utils/creature";
+import { formatCondition } from "src/utils/conditions";
 
 import { tracker } from "src/tracker/stores/tracker";
 import type { UpdateLogMessage } from "./logger.types";
@@ -13,31 +14,41 @@ export interface LogState {
 }
 
 export default class Logger {
-    public async setLogFile(logFile: string) {
-        this.logFile = logFile;
-        this.logging = true;
-
-        await this.setFile();
-    }
-    public getLogFile() {
-        return this.logFile ? normalizePath(this.logFile) : "";
-    }
     private logFile: string;
-    async setFile() {
-        const file = (await this.adapter.exists(normalizePath(this.logFile)))
-            ? await this.vault.getAbstractFileByPath(
-                  normalizePath(this.logFile)
-              )
-            : await this.vault.create(this.logFile, ``);
+    private file: TFile;
+    private generation = 0;
+    private pending = Promise.resolve();
+    private restoring?: Promise<void>;
 
-        if (file instanceof TFile) {
-            this.file = file;
-        }
+    reset() {
+        this.generation++;
+        this.restoring = undefined;
+        this.logging = false;
+        this.logFile = undefined;
+        this.file = undefined;
+    }
+
+    public async setLogFile(logFile: string) {
+        const generation = ++this.generation;
+        this.logFile = normalizePath(logFile);
+        this.logging = false;
+        this.file = undefined;
+        const path = this.logFile;
+        const file = (await this.adapter.exists(path))
+            ? this.vault.getAbstractFileByPath(path)
+            : await this.vault.create(path, "");
+        if (!(file instanceof TFile)) throw new Error(`Combat log is not a file: ${path}`);
+        if (generation !== this.generation) return;
+        this.file = file;
+        this.logging = true;
+    }
+
+    public getLogFile() {
+        return this.logFile ?? "";
     }
     getFile(): TFile {
         return this.file;
     }
-    private file: TFile;
     constructor(public plugin: InitiativeTracker) {}
     get enabled() {
         return this.plugin.data.logging;
@@ -58,21 +69,32 @@ export default class Logger {
         if (!this.enabled) return;
 
         if (typeof param == "string") {
-            await this.setLogFile(param);
+            // A cold Add can log synchronously while the linked file opens.
+            // Queue only the write, leaving the roster update synchronous.
+            const opening = this.setLogFile(param);
+            this.restoring = opening;
+            try {
+                await opening;
+            } finally {
+                if (this.restoring === opening) this.restoring = undefined;
+            }
         } else {
+            const generation = this.generation + 1;
             await this.setLogFile(
                 `${this.folder}/${Date.now()} - ${param.name ?? "Combat"}.md`
             );
-            await this.log(
+            if (generation !== this.generation || !this.file) return;
+            const append = (...parts: string[]) => this.enqueue(generation, parts);
+            await append(
                 `**Combat started ${new Date().toLocaleString()}**\n\n`
             );
-            await this.log("## Players");
-            await this.log("| Player | Initiative | HP | Statuses |");
-            await this.log("| --- | :-: | :-: | :-: |");
+            await append("## Players");
+            await append("| Player | Initiative | HP | Statuses |");
+            await append("| --- | :-: | :-: | :-: |");
             for (const player of param.players.sort(
                 (a, b) => b.initiative - a.initiative
             )) {
-                await this.log(
+                await append(
                     "|",
                     player.getName().replace("|", "\\|"),
                     "|",
@@ -82,7 +104,7 @@ export default class Logger {
                     "|",
                     [
                         ...(player.status.size
-                            ? [...player.status].map((c) => c.name)
+                            ? [...player.status].map(formatCondition)
                             : ["-"])
                     ]
                         .join(", ")
@@ -90,13 +112,13 @@ export default class Logger {
                     "|"
                 );
             }
-            await this.log("## Creatures");
-            await this.log("| Creature | Initiative  | HP | Statuses |");
-            await this.log("| --- | :-: | :-: | :-: |");
+            await append("## Creatures");
+            await append("| Creature | Initiative  | HP | Statuses |");
+            await append("| --- | :-: | :-: | :-: |");
             for (const creature of param.creatures.sort(
                 (a, b) => b.initiative - a.initiative
             )) {
-                await this.log(
+                await append(
                     "|",
                     creature.getName().replace("|", "\\|"),
                     "|",
@@ -106,7 +128,7 @@ export default class Logger {
                     "|",
                     [
                         ...(creature.status.size
-                            ? [...creature.status].map((c) => c.name)
+                            ? [...creature.status].map(formatCondition)
                             : ["-"])
                     ]
                         .join(", ")
@@ -115,20 +137,43 @@ export default class Logger {
                 );
             }
 
-            await this.log("\n\n## Combat Log");
-            await this.log("\n### Round 1");
-            await this.log(
-                `\n##### ${tracker.getOrderedCreatures()[0].getName()}'s turn`
-            );
+            await append("\n\n## Combat Log");
+            await append(`\n### Round ${param.round}`);
+            if (this.plugin.data.roundSummaries) this.logRoster(tracker.getOrderedCreatures());
+            const first = tracker.getOrderedCreatures()[0];
+            if (first) await append(`\n##### ${first.getName()}'s turn`);
         }
     }
-    async log(...msg: string[]) {
-        if (!this.enabled) return;
-        if (!this.file) return;
-        if (!(await this.adapter.exists(this.logFile))) {
-            await this.setLogFile(this.logFile);
-        }
-        await this.vault.append(this.file, `${msg.join(" ")}\n`);
+    private enqueue(generation: number, message: string[]) {
+        const opening = this.restoring;
+        const operation = this.pending.then(async () => {
+            if (opening !== undefined) await opening;
+            if (generation !== this.generation || !this.file) return;
+            let file = this.file;
+            const exists = await this.adapter.exists(this.logFile);
+            if (generation !== this.generation) return;
+            if (!exists) {
+                file = await this.vault.create(this.logFile, "");
+                if (generation !== this.generation) return;
+                this.file = file;
+            }
+            await this.vault.append(file, `${message.join(" ")}\n`);
+        });
+        // Keep later writes available after one failed append.
+        this.pending = operation.catch(() => {});
+        return operation;
+    }
+
+    private get canLog() {
+        return this.enabled && (this.file !== undefined || this.restoring !== undefined);
+    }
+
+    log(...message: string[]) {
+        if (!this.canLog) return;
+        this.enqueue(this.generation, message).catch((error: unknown) => {
+            console.error("Initiative Tracker could not write to the combat log.", error);
+            new Notice("Could not write to the combat log.");
+        });
     }
     public join(strings: string[], joiner: string = "and") {
         if (strings.length == 1) {
@@ -138,6 +183,15 @@ export default class Logger {
             -1
         )}`;
     }
+    logRoster(roster: Creature[]) {
+        if (!this.canLog || !roster.length) return;
+        this.log(roster.map(c => {
+            const conditions = [...c.status].map(formatCondition).join(", ") || "no conditions";
+            const temp = c.temp ? ` (+${c.temp} temporary)` : "";
+            return `- ${c.getName()} · initiative ${c.initiative} · ${c.hp}/${c.current_max} HP${temp} · ${conditions}`.replace(/[\r\n]+/g, " ");
+        }).join("\n"));
+    }
+
     logUpdate(messages: UpdateLogMessage[]) {
         const toLog: string[] = [];
         for (const message of messages) {
@@ -149,30 +203,17 @@ export default class Logger {
                             -1 * message.hp
                         ).toString()} temporary HP`
                     );
-                } else if (message.max) {
-                    if (message.hp < 0) {
-                        perCreature.push(
-                            `${message.name} took ${(
-                                -1 * message.hp
-                            ).toString()} max HP damage${
-                                message.unc ? " and died" : ""
-                            }`
-                        );
-                    } else {
-                        perCreature.push(
-                            `${
-                                message.name
-                            } gained ${message.hp.toString()} max HP`
-                        );
-                    }
                 } else if (message.hp < 0) {
-                    perCreature.push(
-                        `${message.name} took ${(
-                            -1 * message.hp
-                        ).toString()} damage${
-                            message.unc ? " and was knocked unconscious" : ""
-                        }`
-                    );
+                    const damage = message.max ? "max HP damage" : "damage";
+                    perCreature.push(`${message.name} took ${-message.hp} ${damage}`);
+                    if (message.depletedHP !== undefined) perCreature.push(`and dropped to ${message.depletedHP} HP`);
+                    if (message.automaticCondition) {
+                        perCreature.push(message.automaticCondition.knockedUnconscious
+                            ? "and was knocked unconscious"
+                            : `and took ${message.automaticCondition.name} status`);
+                    }
+                } else if (message.max) {
+                    perCreature.push(`${message.name} gained ${message.hp} max HP`);
                 } else if (message.hp > 0) {
                     perCreature.push(
                         `${

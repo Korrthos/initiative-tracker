@@ -4,11 +4,12 @@ import {
     type TableHeaderState
 } from "src/builder/builder.types";
 import { type SRDMonster } from "src/types/creatures";
-import { convertFraction } from "../../../utils";
+import { convertFraction, getRpgSystem } from "../../../utils";
+import { players } from "../players";
 import type InitiativeTracker from "../../../main";
-import { Modal } from "obsidian";
 import copy from "fast-copy";
 import { getId } from "../../../utils/creature";
+import { bestiaryValue } from "../bestiary-value";
 
 export const playerCount = writable(0);
 
@@ -21,33 +22,19 @@ export class TableHeader {
         public type: SortFunctions,
         public func?: string
     ) {}
-    private _func: (a: SRDMonster, b: SRDMonster) => number =
-        this.getSortByType();
-    private getSortByType() {
-        switch (this.type) {
-            case SortFunctions.LOCAL_COMPARE: {
-                return (a: Record<string, any>, b: Record<string, any>) =>
-                    (a[this.field] ?? "").localeCompare(b[this.field] ?? "");
-            }
-            case SortFunctions.CONVERT_FRACTION: {
-                return (a: Record<string, any>, b: Record<string, any>) =>
-                    convertFraction(a[this.field] ?? 0) -
-                    convertFraction(b[this.field] ?? 0);
-            }
-            case SortFunctions.CUSTOM: {
-                return new Function("a", "b", this.func!) as (
-                    a: SRDMonster,
-                    b: SRDMonster
-                ) => number;
-            }
+    public sortAsc(a: SRDMonster, b: SRDMonster) {
+        if (this.type === SortFunctions.CONVERT_FRACTION) {
+            const first = convertFraction(bestiaryValue(a, this.field) ?? 0);
+            const second = convertFraction(bestiaryValue(b, this.field) ?? 0);
+            return (Number.isFinite(first) ? first : 0) -
+                (Number.isFinite(second) ? second : 0);
         }
+        // Scripted and unknown legacy types use the linked field's text.
+        return String(bestiaryValue(a, this.field) ?? "").localeCompare(String(bestiaryValue(b, this.field) ?? ""));
     }
 
-    public sortAsc(a: SRDMonster, b: SRDMonster) {
-        return this._func(a, b);
-    }
     public sortDesc(a: SRDMonster, b: SRDMonster) {
-        return this._func(b, a);
+        return this.sortAsc(b, a);
     }
 
     public toState(): TableHeaderState {
@@ -55,11 +42,11 @@ export class TableHeader {
             text: this.text,
             field: this.field,
             type: this.type,
-            ...(this.func && this.func.length ? { func: this.func } : {})
+            ...(typeof this.func === "string" ? { func: this.func } : {})
         };
     }
 
-    public static fromState(state: TableHeaderState): TableHeader {
+    public static fromState(this: void, state: TableHeaderState): TableHeader {
         return new TableHeader(state.text, state.field, state.type, state.func);
     }
     public static get defaultState() {
@@ -75,6 +62,11 @@ export const DEFAULT_HEADERS: TableHeaderState[] = [
     {
         text: "CR",
         field: "cr",
+        type: SortFunctions.CONVERT_FRACTION
+    },
+    {
+        text: "XP",
+        field: "xp",
         type: SortFunctions.CONVERT_FRACTION
     },
     {
@@ -111,7 +103,16 @@ export function createTable(plugin: InitiativeTracker, monsters: SRDMonster[]) {
     }
     if (!plugin.data.builder.headers) {
         plugin.data.builder.headers = copy(DEFAULT_HEADERS);
-        plugin.saveSettings();
+    }
+    if (!plugin.data.builder.xpColumnAdded) {
+        const headers = plugin.data.builder.headers;
+        if (!headers.some((header) => header.field === "xp")) {
+            const position = headers.findIndex((header) => header.field === "cr");
+            headers.splice(position < 0 ? headers.length : position + 1, 0,
+                copy(DEFAULT_HEADERS.find((header) => header.field === "xp")));
+        }
+        plugin.data.builder.xpColumnAdded = true;
+        plugin.saveSettingsWithNotice();
     }
 
     const store = writable<TableHeader[]>(
@@ -119,11 +120,31 @@ export function createTable(plugin: InitiativeTracker, monsters: SRDMonster[]) {
     );
     const { subscribe, set, update } = store;
     const creatures = writable<SRDMonster[]>(copy(monsters));
+    const xpFor = (creature: SRDMonster, levels = get(players.levels)): number | null => {
+        const system = getRpgSystem(plugin);
+        // CR-based systems do not express their difficulty values in XP.
+        const value = system.valueUnit === "XP" ? system.getCreatureDifficulty(creature, levels) : creature.xp;
+        return typeof value === "number" && Number.isFinite(value) ? value : null;
+    };
 
-    let sortDir = writable(true); //true == asc, false == des
+    const sortDir = writable(true); //true == asc, false == des
     const allHeaders = derived(store, (headers) => {
         return [NAME_HEADER, ...headers];
     });
+    const sortCreatures = (rows: SRDMonster[], field: TableHeader) => {
+        const ascending = get(sortDir);
+        if (field.field === "xp" && field.type === SortFunctions.CONVERT_FRACTION) {
+            const levels = get(players.levels);
+            const experience = new Map(rows.map((creature) => [creature, xpFor(creature, levels)]));
+            return rows.sort((a, b) => {
+                const first = experience.get(a), second = experience.get(b);
+                if (first === null) return second === null ? 0 : 1;
+                if (second === null) return -1;
+                return (first - second) * (ascending ? 1 : -1);
+            });
+        }
+        return rows.sort(ascending ? field.sortAsc.bind(field) : field.sortDesc.bind(field));
+    };
     const sort = (field: TableHeader) =>
         update((headers) => {
             if (field.active) {
@@ -135,19 +156,12 @@ export function createTable(plugin: InitiativeTracker, monsters: SRDMonster[]) {
                 sortDir.set(true);
             }
 
-            creatures.update((creatures) => {
-                creatures.sort(
-                    get(sortDir)
-                        ? field.sortAsc.bind(field)
-                        : field.sortDesc.bind(field)
-                );
-                return creatures;
-            });
+            creatures.update((rows) => sortCreatures(rows, field));
             return headers;
         });
     function updateAndSave(updater: Updater<TableHeader[]>): void {
         update(updater);
-        plugin.saveSettings();
+        plugin.saveSettingsWithNotice();
     }
     return {
         allHeaders,
@@ -157,22 +171,35 @@ export function createTable(plugin: InitiativeTracker, monsters: SRDMonster[]) {
         sort,
         sortDir,
         creatures,
+        replaceCreatures: (entries: SRDMonster[]) => {
+            monsters = entries;
+            const next = copy(entries);
+            const active = get(allHeaders).find((header) => header.active);
+            creatures.set(active ? sortCreatures(next, active) : next);
+        },
+        xpFor,
+        reloadHeaders: () => {
+            NAME_HEADER.active = false;
+            sortDir.set(true);
+            set((plugin.data.builder.headers ?? DEFAULT_HEADERS).map(TableHeader.fromState));
+            creatures.set(copy(monsters));
+        },
         reset: () =>
             creatures.update(() => {
                 return copy(monsters);
             }),
         setHeadersFromState: (headers: TableHeaderState[]) =>
-            updateAndSave((_) => {
+            updateAndSave((prior) => {
                 plugin.data.builder.headers = headers;
                 const newHeaders = headers.map((h) => TableHeader.fromState(h));
-                const active = _.findIndex((h) => h.active);
+                const active = prior.findIndex((h) => h.active);
                 if (active >= 0 && active < newHeaders.length) {
                     newHeaders[active].active = true;
                 }
                 return newHeaders;
             }),
         resetToDefault: () =>
-            updateAndSave((_) => {
+            updateAndSave(() => {
                 plugin.data.builder.headers = copy(DEFAULT_HEADERS);
                 return plugin.data.builder.headers.map((h) =>
                     TableHeader.fromState(h)

@@ -1,11 +1,12 @@
 <script lang="ts">
-    import { ExtraButtonComponent } from "obsidian";
+    import { setIcon } from "obsidian";
 
     import type InitiativeTracker from "src/main";
     import { tracker } from "src/tracker/stores/tracker";
     import { START_ENCOUNTER } from "src/utils";
-    import { Creature } from "src/utils/creature";
-    import type { StackRoller } from "@javalent/dice-roller";
+    import type { Creature } from "src/utils/creature";
+    import { expandEncounterCreatures } from "../encounter-creatures";
+    import type { DiceRollerStack } from "src/types/dice-roller";
     import { setContext } from "svelte";
 
     export let creatures: Map<Creature, number | string>;
@@ -15,7 +16,7 @@
     export let rollHP: boolean = plugin.data.rollHP;
 
     const creatureMap: Map<Creature, number> = new Map();
-    const rollerMap: Map<Creature, StackRoller> = new Map();
+    const rollerMap: Map<Creature, DiceRollerStack> = new Map();
 
     for (let [creature, count] of creatures) {
         let number: number = Number(count);
@@ -36,24 +37,12 @@
     }
 
     const openButton = (node: HTMLElement) => {
-        new ExtraButtonComponent(node).setIcon(START_ENCOUNTER);
+        setIcon(node, START_ENCOUNTER);
     };
-    const open = async () => {
-        if (!plugin.view) {
-            await plugin.addTrackerView();
-        }
+    const open = () => {
+        const creatures = expandEncounterCreatures(creatureMap);
 
-        const view = plugin.view;
-        const creatures: Creature[] = [...creatureMap]
-            .map(([creature, number]) => {
-                if (isNaN(Number(number)) || number < 1) return [creature];
-                return [...Array(number).keys()].map((v) =>
-                    Creature.new(creature)
-                );
-            })
-            .flat();
-
-        tracker.new(plugin, {
+        return plugin.startEncounter({
             creatures: creatures.map((c) => c.toJSON()),
             name: null,
             state: false,
@@ -62,26 +51,22 @@
             newLog: true,
             roll: true
         });
-        plugin.app.workspace.revealLeaf(view.leaf);
     };
 
     const addButton = (node: HTMLElement) => {
-        new ExtraButtonComponent(node).setIcon("plus-with-circle");
+        setIcon(node, "plus-circle");
     };
 
     const add = async (evt: MouseEvent) => {
         if (!plugin.view) {
             await plugin.addTrackerView();
         }
-        const creatures: Creature[] = [...creatureMap]
-            .map(([creature, number]) => {
-                if (isNaN(Number(number)) || number < 1) return [creature];
-                return [...Array(number).keys()].map((v) =>
-                    Creature.new(creature)
-                );
-            })
-            .flat();
-        tracker.add(plugin, rollHP, ...creatures);
+        const creatures = expandEncounterCreatures(creatureMap);
+        try {
+            await tracker.add(plugin, rollHP, ...creatures);
+        } catch (error) {
+            plugin.reportFailure("Could not add these creatures to the tracker.", error);
+        }
     };
 
     const rollerEl = (node: HTMLElement, creature: Creature) => {
@@ -147,16 +132,16 @@
         {/if}
     </span>
     <span class="icons">
-        <span
+        <button type="button" class="clickable-icon"
             use:openButton
             on:click|stopPropagation={open}
             aria-label="Begin Encounter"
-        />
-        <span
+        ></button>
+        <button type="button" class="clickable-icon"
             use:addButton
             on:click|stopPropagation={add}
             aria-label="Add to Encounter"
-        />
+        ></button>
     </span>
 </span>
 
@@ -165,13 +150,18 @@
         cursor: pointer;
     }
     .encounter-line {
-        display: flex;
-        gap: 1rem;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4em;
+        vertical-align: middle;
     }
     .icons {
         display: flex;
     }
-    .icons > span :global(.clickable-icon) {
-        margin-right: 0;
+    .icons button.clickable-icon {
+        height: auto;
+        background: transparent;
+        box-shadow: none;
+        padding: 0.2em;
     }
 </style>

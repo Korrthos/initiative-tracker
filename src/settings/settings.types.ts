@@ -7,6 +7,7 @@ import type { BuilderState } from "src/builder/builder.types";
 export interface InitiativeTrackerData {
     beginnerTips: boolean;
     displayDifficulty: boolean;
+    showLeafOnStartup: boolean;
     preferStatblockLink: boolean;
     statuses: Condition[];
     unconsciousId: string;
@@ -31,20 +32,29 @@ export interface InitiativeTrackerData {
     monsterMarker: string;
     state: InitiativeViewState;
     encounters: { [key: string]: InitiativeViewState };
+    previousBattle?: InitiativeViewState | null;
     condense: boolean;
     clamp: boolean;
     hpOverflow: string;
     additiveTemp: boolean;
     autoStatus: boolean;
+    autoRemoveUnconscious: boolean;
     warnedAboutImports: boolean;
     logging: boolean;
+    roundSummaries: boolean;
     logFolder: string;
     resolveTies: string;
     useLegacy: boolean;
     diplayPlayerHPValues: boolean;
+    playerHPException?: "never" | "outsideCombat" | "whenFull" | "outsideCombatOrFull";
+    playerViewAC?: "off" | "individual" | "sameName";
     rollHP: boolean;
     builder: BuilderState;
     descending: boolean;
+    dragEnabled: boolean;
+    showBaseColorColumn: boolean;
+    showPlayerViewColours: boolean;
+    recentBaseColours: string[];
     version: number[];
 
     rollPlayerInitiatives: RollPlayerInitiativeBehavior;

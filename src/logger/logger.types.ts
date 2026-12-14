@@ -7,7 +7,8 @@ export interface UpdateLogMessage {
     remove_status: string[] | null;
     max: boolean;
     saved: boolean;
-    unc: boolean;
+    automaticCondition?: { name: string; knockedUnconscious: boolean };
+    depletedHP?: number;
     ac: string;
     ac_add: boolean;
 }
